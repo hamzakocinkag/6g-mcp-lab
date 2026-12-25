@@ -1,2 +1,2 @@
-fastmcp
-cryptography
+-r ../requirements.txt
+-c ../constraints.txt

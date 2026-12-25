@@ -1,119 +1,70 @@
-import asyncio
-import hashlib
-import hmac
-import random
+"""Mode B, host side: one MCP server per (auth mode, profile) pair.
+
+Ports start at BASE_PORT (default 9000), auth modes outer, profiles inner:
+with the default 5 profiles, 9000-9004 = none, 9005-9009 = oauth,
+9010-9014 = sacva. Each port is shaped with its profile by tc/netem on the
+container's interface (downlink on egress, uplink on ingress via IFB), so
+the Raspberry Pi sees real kernel-level delay, jitter, loss and rate limits.
+
+Environment: PROFILES (must match the Pi), BASE_PORT, NETEM_IFACE
+(default eth0), NETEM=0 to disable shaping.
+"""
+import os
+import signal
+import sys
 import threading
-import time
+from pathlib import Path
+
 import uvicorn
-from cryptography.hazmat.primitives import serialization
-from fastmcp import FastMCP
-from starlette.middleware import Middleware
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import JSONResponse
 
-OAUTH_SECRET = b"6g-oauth-server-secret"
-with open("agent_public.pem", "rb") as f:
-    AGENT_PUBKEY = serialization.load_pem_public_key(f.read())
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
 
-PROFILES = {
-    "ideal":     {"latency_ms": 1,   "jitter_ms": 0.5},
-    "cell_edge": {"latency_ms": 40,  "jitter_ms": 15},
-    "congested": {"latency_ms": 120, "jitter_ms": 50},
-    "ntn":       {"latency_ms": 300, "jitter_ms": 30},
-}
-MODES = ["none", "oauth", "sacva"]
-PROFILE_LIST = ["ideal", "cell_edge", "congested", "ntn"]
+from core import netem, profiles  # noqa: E402
+from core.auth import new_nonce_cache  # noqa: E402
+from core.keys import load_server_keystore  # noqa: E402
+from core.server import KEEP_ALIVE_S, build_app  # noqa: E402
 
-def build_app(auth_mode: str):
-    mcp = FastMCP(f"6G-Server-{auth_mode}")
 
-    @mcp.tool()
-    def get_slice_status(slice_name: str = "urllc") -> dict:
-        targets = {"urllc": 1.0, "embb": 10.0, "mmtc": 50.0}
-        return {"slice": slice_name, "status": "active", "latency_target_ms": targets.get(slice_name, 20.0)}
+def main() -> None:
+    keystore = load_server_keystore()
+    pmap = profiles.port_map(profiles.from_env(), int(os.getenv("BASE_PORT", "9000")))
 
-    @mcp.tool()
-    def request_bandwidth(mbps: int) -> dict:
-        return {"requested_mbps": mbps, "granted_mbps": min(mbps, 1000), "status": "granted"}
+    # One app per port (an MCP session manager cannot be shared between
+    # servers), but one replay cache per auth mode, so a request captured on
+    # one port cannot be replayed on another.
+    nonce_caches = {"sacva": new_nonce_cache()}
+    for port, (mode, _) in pmap.items():
+        app = build_app(mode, keystore, nonce_cache=nonce_caches.get(mode))
+        threading.Thread(target=uvicorn.run, daemon=True,
+                         kwargs=dict(app=app, host="0.0.0.0", port=port, log_level="warning",
+                                     timeout_keep_alive=KEEP_ALIVE_S)).start()
 
-    def make_token() -> str:
-        ts = str(int(time.time()))
-        sig = hmac.new(OAUTH_SECRET, ts.encode(), hashlib.sha256).hexdigest()
-        return f"{ts}.{sig}"
+    iface = os.getenv("NETEM_IFACE", "eth0")
+    if os.getenv("NETEM", "1") != "0":
+        both = netem.shape_ports(iface, {port: prof for port, (_, prof) in pmap.items()})
+        shaping = (f"tc/netem on {iface} (downlink egress, uplink ingress via ifb0)" if both else
+                   f"WARNING: tc/netem on {iface} downlink ONLY (no IFB); RTTs are about half "
+                   "of the profile values, do not use these results as-is")
+    else:
+        shaping = "DISABLED (NETEM=0)"
 
-    def verify_token(token: str) -> bool:
-        try:
-            ts, sig = token.split(".")
-            expected = hmac.new(OAUTH_SECRET, ts.encode(), hashlib.sha256).hexdigest()
-            return hmac.compare_digest(sig, expected) and abs(time.time() - int(ts)) < 60
-        except Exception:
-            return False
+    for port, (mode, prof) in pmap.items():
+        p = profiles.get(prof)
+        print(f"Ready: {port} -> {mode:6s} | {prof:9s} ({p['source']}, {p['downlink']['delay_ms']} ms one-way)")
+    print(f"\nShaping: {shaping}")
+    print(f"All servers up ({min(pmap)}-{max(pmap)}). Start the benchmark on the Raspberry Pi.", flush=True)
 
-    @mcp.custom_route("/token", methods=["POST"])
-    async def issue_token(request: Request) -> JSONResponse:
-        return JSONResponse({"access_token": make_token(), "token_type": "Bearer"})
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    try:
+        stop.wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if os.getenv("NETEM", "1") != "0":
+            netem.clear(iface, "ifb0")
 
-    class AuthMiddleware(BaseHTTPMiddleware):
-        async def dispatch(self, request: Request, call_next):
-            if request.url.path == "/token" or auth_mode == "none":
-                return await call_next(request)
-            if auth_mode == "oauth":
-                token = request.headers.get("authorization", "").replace("Bearer ", "", 1)
-                if not verify_token(token):
-                    return JSONResponse({"error": "invalid_oauth_token"}, status_code=401)
-            elif auth_mode == "sacva":
-                ts = request.headers.get("x-sacva-ts", "")
-                slc = request.headers.get("x-6g-slice", "")
-                sig_hex = request.headers.get("x-sacva-sig", "")
-                try:
-                    if not ts or not slc or abs(time.time() - int(ts)) > 30:
-                        raise ValueError("stale_or_missing")
-                    AGENT_PUBKEY.verify(bytes.fromhex(sig_hex), f"{ts}:{slc}".encode())
-                except Exception:
-                    return JSONResponse({"error": "invalid_ed25519_signature"}, status_code=401)
-            return await call_next(request)
-
-    return mcp.http_app(path="/mcp", middleware=[Middleware(AuthMiddleware)])
-
-def run_uvicorn(app, port: int):
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
-
-async def start_proxy(listen_port: int, target_port: int, profile: dict):
-    async def pipe(reader, writer):
-        try:
-            while data := await reader.read(65536):
-                delay = max(0, profile["latency_ms"] + random.uniform(-profile["jitter_ms"], profile["jitter_ms"]))
-                await asyncio.sleep(delay / 1000.0)
-                writer.write(data)
-                await writer.drain()
-        except Exception:
-            pass
-        finally:
-            writer.close()
-
-    async def handle(cr, cw):
-        sr, sw = await asyncio.open_connection("127.0.0.1", target_port)
-        await asyncio.gather(pipe(cr, sw), pipe(sr, cw))
-
-    return await asyncio.start_server(handle, "0.0.0.0", listen_port)
-
-async def main():
-    for i, mode in enumerate(MODES):
-        threading.Thread(target=run_uvicorn, args=(build_app(mode), 8101 + i), daemon=True).start()
-    await asyncio.sleep(1.5)
-
-    servers = []
-    port = 9000
-    for i, mode in enumerate(MODES):
-        for p_name in PROFILE_LIST:
-            srv = await start_proxy(port, 8101 + i, PROFILES[p_name])
-            servers.append(srv)
-            print(f"Hazır: {port} -> {mode:6s} | {p_name}")
-            port += 1
-
-    print("\nTüm 6G-MCP sunucu ve profilleri hazır (9000-9011). Pi 4'ten başlatabilirsin!")
-    await asyncio.gather(*(s.serve_forever() for s in servers))
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

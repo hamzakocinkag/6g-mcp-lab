@@ -1,0 +1,13 @@
+scenario,auth_mode,http_status,outcome,elapsed_ms
+missing_auth,none,400,PASSED,17.82
+tampered_slice,none,400,PASSED,1.45
+stale_timestamp,none,400,PASSED,0.92
+valid_request,none,400,PASSED,0.94
+missing_auth,oauth,401,BLOCKED,0.74
+tampered_slice,oauth,400,PASSED,1.28
+stale_timestamp,oauth,400,PASSED,1.39
+valid_request,oauth,400,PASSED,0.98
+missing_auth,sacva,401,BLOCKED,1.66
+tampered_slice,sacva,401,BLOCKED,1.32
+stale_timestamp,sacva,401,BLOCKED,0.74
+valid_request,sacva,400,PASSED,1.77

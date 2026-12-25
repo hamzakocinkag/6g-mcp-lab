@@ -1,0 +1,2 @@
+fastmcp==4.2.11
+cryptography==51.0.1

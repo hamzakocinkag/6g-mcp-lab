@@ -14,3 +14,6 @@ mcp-agent-env/
 # İşletim sistemi ve editör dosyaları
 .DS_Store
 .vscode/
+
+# Generated key material (see keygen.py)
+keys/

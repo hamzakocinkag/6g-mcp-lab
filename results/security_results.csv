@@ -1,13 +1,31 @@
-scenario,auth_mode,http_status,outcome,elapsed_ms
-missing_auth,none,400,PASSED,17.82
-tampered_slice,none,400,PASSED,1.45
-stale_timestamp,none,400,PASSED,0.92
-valid_request,none,400,PASSED,0.94
-missing_auth,oauth,401,BLOCKED,0.74
-tampered_slice,oauth,400,PASSED,1.28
-stale_timestamp,oauth,400,PASSED,1.39
-valid_request,oauth,400,PASSED,0.98
-missing_auth,sacva,401,BLOCKED,1.66
-tampered_slice,sacva,401,BLOCKED,1.32
-stale_timestamp,sacva,401,BLOCKED,0.74
-valid_request,sacva,400,PASSED,1.77
+scenario,description,auth_mode,outcome,detail
+valid_request,"control: legitimate agent, correct slice",none,ACCEPTED,tool result returned
+missing_credentials,no credentials at all,none,ACCEPTED,tool result returned
+forged_credential,attacker-made signature / token,none,ACCEPTED,tool result returned
+tampered_credential,valid credential with the slice changed,none,ACCEPTED,tool result returned
+stale_credential,expired token / 60 s old signature,none,ACCEPTED,tool result returned
+future_timestamp,pre-signed request dated 25 s ahead,none,n/a,no timestamp in this scheme
+cross_slice_call,credential for mmtc used on slice urllc,none,ACCEPTED,tool result returned
+anonymous_token_request,POST /token without client credentials,none,n/a,no token endpoint in this scheme
+replay_captured_request,captured request re-sent unchanged,none,ACCEPTED,tool result returned
+modify_captured_request,captured request re-sent with changed arguments,none,ACCEPTED,tool result returned
+valid_request,"control: legitimate agent, correct slice",oauth,ACCEPTED,tool result returned
+missing_credentials,no credentials at all,oauth,REJECTED,missing_token
+forged_credential,attacker-made signature / token,oauth,REJECTED,invalid_token
+tampered_credential,valid credential with the slice changed,oauth,REJECTED,invalid_token
+stale_credential,expired token / 60 s old signature,oauth,REJECTED,expired_token
+future_timestamp,pre-signed request dated 25 s ahead,oauth,n/a,no timestamp in this scheme
+cross_slice_call,credential for mmtc used on slice urllc,oauth,REJECTED,slice_mismatch
+anonymous_token_request,POST /token without client credentials,oauth,REJECTED,invalid_client
+replay_captured_request,captured request re-sent unchanged,oauth,ACCEPTED,tool result returned
+modify_captured_request,captured request re-sent with changed arguments,oauth,ACCEPTED,tool result returned
+valid_request,"control: legitimate agent, correct slice",sacva,ACCEPTED,tool result returned
+missing_credentials,no credentials at all,sacva,REJECTED,missing_sacva_headers
+forged_credential,attacker-made signature / token,sacva,REJECTED,invalid_signature
+tampered_credential,valid credential with the slice changed,sacva,REJECTED,invalid_signature
+stale_credential,expired token / 60 s old signature,sacva,REJECTED,stale_timestamp
+future_timestamp,pre-signed request dated 25 s ahead,sacva,REJECTED,future_timestamp
+cross_slice_call,credential for mmtc used on slice urllc,sacva,REJECTED,slice_mismatch
+anonymous_token_request,POST /token without client credentials,sacva,n/a,no token endpoint in this scheme
+replay_captured_request,captured request re-sent unchanged,sacva,REJECTED,replayed_nonce
+modify_captured_request,captured request re-sent with changed arguments,sacva,REJECTED,invalid_signature
